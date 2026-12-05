@@ -1,0 +1,56 @@
+name: Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build container
+        id: build
+        run: docker build -t lab-ci .
+
+      - name: Lint HTML
+        run: npx --yes htmlhint --rules tag-pair index.html
+
+      - name: Smoke test container
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          docker run -d --name lab-ci -p 8080:80 lab-ci
+          trap 'docker rm -f lab-ci >/dev/null' EXIT
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --retry-delay 1 http://localhost:8080/ -o /tmp/lab-page.html
+          set -x
+          grep -Fq 'id="lab-ready"' /tmp/lab-page.html
+          echo OK
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check release gate
+        run: echo "CI passed"
+
+      - uses: actions/checkout@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+      - name: Build and push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:latest"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -t "$image" .
+          docker push "$image"
